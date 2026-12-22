@@ -87,6 +87,7 @@ public class ItemPackModule extends TexturePackModule<ItemPackModule> {
     private static final Set<String> REGISTERED_ITEM_BLOCKS = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private static final Map<Identifier, org.geysermc.geyser.api.util.Identifier> ITEM_RENDER_BLOCKS = new java.util.concurrent.ConcurrentHashMap<>();
     private final Map<String, Set<String>> sharedSegments = new HashMap<>();
+    private final Map<String, ImageUtil.Transparency> textureTransparency = new HashMap<>();
     private BufferedImage grassColormap;
 
     public ItemPackModule() {
@@ -314,6 +315,12 @@ public class ItemPackModule extends TexturePackModule<ItemPackModule> {
         for (Model model : context.assets(ResourcePack::models)) {
             modelsByNamespace.computeIfAbsent(model.key().namespace(), namespace -> new ArrayList<>()).add(model.key());
         }
+        for (Texture texture : context.assets(ResourcePack::textures)) {
+            ImageUtil.Transparency transparency = ImageUtil.transparency(texture.data());
+            if (transparency != ImageUtil.Transparency.OPAQUE) {
+                this.textureTransparency.put(texture.key().toString().replace(".png", ""), transparency);
+            }
+        }
         for (Map.Entry<String, List<Key>> entry : modelsByNamespace.entrySet()) {
             this.sharedSegments.put(entry.getKey(), GeometryNaming.sharedSegments(entry.getValue()));
         }
@@ -484,6 +491,22 @@ public class ItemPackModule extends TexturePackModule<ItemPackModule> {
     }
 
     /**
+     * Gets the Bedrock render method for a texture, so a transparent part of an item model (EG a
+     * backpack's tank window) stays transparent instead of drawing as an opaque white face.
+     *
+     * @param texture the texture location
+     * @return the render method to use
+     */
+    @NotNull
+    private String renderMethod(@NotNull String texture) {
+        return switch (this.textureTransparency.getOrDefault(texture, ImageUtil.Transparency.OPAQUE)) {
+            case TRANSLUCENT -> "blend";
+            case CUTOUT -> "alpha_test_single_sided";
+            case OPAQUE -> "opaque";
+        };
+    }
+
+    /**
      * Registers a small custom block for every block item whose Java item model is a distinct
      * 3D model. Bedrock draws an item with the geometry of the block it places, so without this
      * an item whose model differs from its block (EG Create's pump or blaze burner) loses the
@@ -589,7 +612,7 @@ public class ItemPackModule extends TexturePackModule<ItemPackModule> {
                     supplied.add(slot);
                     components.materialInstance(slot, MaterialInstance.builder()
                             .texture(PackUtil.getTextureName(texture.getValue()))
-                            .renderMethod("opaque")
+                            .renderMethod(renderMethod(texture.getValue()))
                             .faceDimming(true)
                             .build());
                 }
@@ -609,7 +632,7 @@ public class ItemPackModule extends TexturePackModule<ItemPackModule> {
                 }
                 components.materialInstance(slot, MaterialInstance.builder()
                         .texture(PackUtil.getTextureName(defaultTexture))
-                        .renderMethod("opaque")
+                        .renderMethod(renderMethod(defaultTexture))
                         .faceDimming(true)
                         .build());
             }
