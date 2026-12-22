@@ -15,6 +15,7 @@ import team.unnamed.creative.model.ModelTextures;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.EnumMap;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -66,6 +67,8 @@ public final class PartModelUtil {
         }
 
         List<Element> elements = new ArrayList<>();
+        ModelTextures.Builder textures = ModelTextures.builder()
+            .addVariable("0", ModelTexture.ofKey(Key.key(texture)));
         String folder = "block/" + prefix + "_";
         for (Key key : modModelKeys) {
             if (!key.namespace().equals(model.key().namespace()) || !key.value().startsWith(folder)) {
@@ -77,8 +80,28 @@ public final class PartModelUtil {
                 continue;
             }
 
+            // A part can carry its own texture slot, EG the backpack's front panel uses
+            // "1" for the dyed-extras texture. Keep those slots instead of pointing every
+            // face at the block texture, which would make the front sample the wrong art
+            Map<String, String> slots = new HashMap<>();
+            if (partModel.textures() != null) {
+                for (Map.Entry<String, ModelTexture> variable : partModel.textures().variables().entrySet()) {
+                    ModelTexture value = variable.getValue();
+                    Key textureKey = value.key();
+                    if (variable.getKey().equals("0") || textureKey == null
+                            || textureKey.equals(Key.key("minecraft:block/dirt"))) {
+                        slots.put(variable.getKey(), "0");
+                        continue;
+                    }
+
+                    String slot = textureKey.value().substring(textureKey.value().lastIndexOf('/') + 1);
+                    textures.addVariable(slot, value);
+                    slots.put(variable.getKey(), slot);
+                }
+            }
+
             for (Element element : partModel.elements()) {
-                elements.add(retarget(element));
+                elements.add(retarget(element, slots));
             }
         }
 
@@ -95,9 +118,7 @@ public final class PartModelUtil {
             .parent(model.parent())
             .ambientOcclusion(model.ambientOcclusion())
             .elements(elements)
-            .textures(ModelTextures.builder()
-                .addVariable("0", ModelTexture.ofKey(Key.key(texture)))
-                .build())
+            .textures(textures.build())
             .build();
     }
 
@@ -115,17 +136,25 @@ public final class PartModelUtil {
     }
 
     /**
-     * Points every face of the element at texture "0", which the assembled model defines as
-     * the block's texture.
+     * Points each face of the element at the slot its part used, mapped onto the slots the
+     * assembled model defines. Dummy "0" slots become the block's texture; real extra slots
+     * keep their own artwork.
+     *
+     * @param element the part's element
+     * @param slots the part's texture variables mapped to the assembled model's slots
+     * @return the element with retargeted faces
      */
     @NotNull
-    private static Element retarget(@NotNull Element element) {
+    private static Element retarget(@NotNull Element element, @NotNull Map<String, String> slots) {
         Map<CubeFace, ElementFace> faces = new EnumMap<>(CubeFace.class);
         for (Map.Entry<CubeFace, ElementFace> entry : element.faces().entrySet()) {
             ElementFace face = entry.getValue();
+            String reference = face.texture();
+            String variable = reference.startsWith("#") ? reference.substring(1) : "0";
+            String slot = slots.getOrDefault(variable, "0");
             faces.put(entry.getKey(), ElementFace.face(
                 face.uv(),
-                "#0",
+                "#" + slot,
                 face.cullFace(),
                 face.rotation(),
                 face.tintIndex()

@@ -326,12 +326,18 @@ public class BlockPackModule extends PackModule<BlockPackModule> {
             }
 
             context.logger().debug("Filling in texture {} for block model {}", texture, key);
-            context.storage().materials().addMaterial(key.toString(), new Materials.Material(
-                Map.of("*", texture),
-                Set.of()
-            ));
 
             Model assembled = PartModelUtil.assemble(model, modModelKeys, context.modelProvider(), texture, context.logger());
+            if (assembled != null) {
+                // The assembled model keeps the part's own texture slots, so build the material
+                // from it; a single "*" would point a part's artwork at the wrong texture
+                context.storage().materials().addMaterial(key.toString(), createMaterial(assembled));
+            } else {
+                context.storage().materials().addMaterial(key.toString(), new Materials.Material(
+                    Map.of("*", texture),
+                    Set.of()
+                ));
+            }
             if (assembled != null) {
                 context.logger().debug("Rebuilt {} from part models", key);
                 replaceModel(context, assembled);
