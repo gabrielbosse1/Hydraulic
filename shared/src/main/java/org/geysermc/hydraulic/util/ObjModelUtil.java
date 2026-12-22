@@ -521,15 +521,78 @@ public final class ObjModelUtil {
             return Collections.emptyList();
         }
 
+        // The mesh's full UV span, so each voxel can take the part of the texture its position
+        // on the face maps to rather than repeating the whole texture on every cube
+        float minU = Float.MAX_VALUE, maxU = -Float.MAX_VALUE;
+        float minV = Float.MAX_VALUE, maxV = -Float.MAX_VALUE;
+        for (Face face : faces) {
+            for (int[] index : face.vertices) {
+                if (index[1] == -1) {
+                    continue;
+                }
+                Vector2Float uv = face.mesh.uvs.get(index[1]);
+                minU = Math.min(minU, uv.x());
+                maxU = Math.max(maxU, uv.x());
+                minV = Math.min(minV, uv.y());
+                maxV = Math.max(maxV, uv.y());
+            }
+        }
+        boolean hasUv = maxU > minU && maxV > minV;
+
         // Merge the voxels into runs along each axis, so a flat wall becomes one element per run
         // instead of one per cube
         List<int[]> boxes = mergeRuns(voxels, stepsX, stepsY, stepsZ);
         List<Element> elements = new ArrayList<>(boxes.size());
         for (int[] box : boxes) {
+            float x0 = fromX + box[0] * stepX;
+            float y0 = fromY + box[1] * stepY;
+            float z0 = fromZ + box[2] * stepZ;
+            float x1 = fromX + (box[0] + box[3]) * stepX;
+            float y1 = fromY + (box[1] + box[4]) * stepY;
+            float z1 = fromZ + (box[2] + box[5]) * stepZ;
+
+            Map<CubeFace, ElementFace> elementFaces = facesOf(new EnumMap<>(CubeFace.class), slot);
+            if (hasUv) {
+                for (CubeFace cubeFace : CubeFace.values()) {
+                    float uFrom, uTo, vFrom, vTo;
+                    switch (cubeFace) {
+                        case NORTH, SOUTH -> {
+                            uFrom = (x0 - fromX) / (toX - fromX);
+                            uTo = (x1 - fromX) / (toX - fromX);
+                            vFrom = (y0 - fromY) / (toY - fromY);
+                            vTo = (y1 - fromY) / (toY - fromY);
+                        }
+                        case EAST, WEST -> {
+                            uFrom = (z0 - fromZ) / (toZ - fromZ);
+                            uTo = (z1 - fromZ) / (toZ - fromZ);
+                            vFrom = (y0 - fromY) / (toY - fromY);
+                            vTo = (y1 - fromY) / (toY - fromY);
+                        }
+                        case UP, DOWN -> {
+                            uFrom = (x0 - fromX) / (toX - fromX);
+                            uTo = (x1 - fromX) / (toX - fromX);
+                            vFrom = (z0 - fromZ) / (toZ - fromZ);
+                            vTo = (z1 - fromZ) / (toZ - fromZ);
+                        }
+                        default -> {
+                            continue;
+                        }
+                    }
+
+                    TextureUV uv = TextureUV.uv(
+                            minU + (maxU - minU) * uFrom,
+                            minV + (maxV - minV) * vFrom,
+                            minU + (maxU - minU) * uTo,
+                            minV + (maxV - minV) * vTo
+                    );
+                    elementFaces.put(cubeFace, ElementFace.face(uv, "#" + slot, cubeFace, 0, ElementFace.DEFAULT_TINT_INDEX));
+                }
+            }
+
             elements.add(Element.element()
-                .from(new Vector3Float(fromX + box[0] * stepX, fromY + box[1] * stepY, fromZ + box[2] * stepZ))
-                .to(new Vector3Float(fromX + (box[0] + box[3]) * stepX, fromY + (box[1] + box[4]) * stepY, fromZ + (box[2] + box[5]) * stepZ))
-                .faces(facesOf(new EnumMap<>(CubeFace.class), slot))
+                .from(new Vector3Float(x0, y0, z0))
+                .to(new Vector3Float(x1, y1, z1))
+                .faces(elementFaces)
                 .build());
         }
 
