@@ -63,6 +63,13 @@ import org.geysermc.pack.bedrock.resource.models.entity.ModelEntity;
 import org.geysermc.pack.bedrock.resource.models.entity.modelentity.Geometry;
 import org.geysermc.pack.bedrock.resource.models.entity.modelentity.geometry.Bones;
 import org.geysermc.pack.bedrock.resource.models.entity.modelentity.geometry.bones.Cubes;
+import org.geysermc.pack.bedrock.resource.models.entity.modelentity.geometry.bones.cubes.Uv;
+import org.geysermc.pack.bedrock.resource.models.entity.modelentity.geometry.bones.cubes.uv.Down;
+import org.geysermc.pack.bedrock.resource.models.entity.modelentity.geometry.bones.cubes.uv.East;
+import org.geysermc.pack.bedrock.resource.models.entity.modelentity.geometry.bones.cubes.uv.North;
+import org.geysermc.pack.bedrock.resource.models.entity.modelentity.geometry.bones.cubes.uv.South;
+import org.geysermc.pack.bedrock.resource.models.entity.modelentity.geometry.bones.cubes.uv.Up;
+import org.geysermc.pack.bedrock.resource.models.entity.modelentity.geometry.bones.cubes.uv.West;
 import org.geysermc.pack.converter.type.model.ModelStitcher;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -408,6 +415,7 @@ public class BlockPackModule extends PackModule<BlockPackModule> {
 
         // Runs first so the display transform patches below re-serialise the fitted geometry
         fitGeometries(bedrockPack);
+        fixDegenerateUvs(bedrockPack);
 
         for (Texture texture : assets.textures()) {
             Key key = texture.key();
@@ -458,6 +466,95 @@ public class BlockPackModule extends PackModule<BlockPackModule> {
                 fitGeometry(geometry);
             }
         }
+    }
+
+    /**
+     * Gives faces whose UV rectangle has collapsed to zero width or height a small area. Java can
+     * draw a face from a zero-area UV by sampling one texel, but Bedrock drops it, which leaves a
+     * hole in models that use such faces - EG the front panel of a Traveller's Backpack.
+     *
+     * @param bedrockPack the pack whose block geometries should be fixed
+     */
+    private static void fixDegenerateUvs(@NotNull BedrockResourcePack bedrockPack) {
+        for (ModelEntity entity : bedrockPack.blockModels().values()) {
+            if (entity.geometry() == null) {
+                continue;
+            }
+
+            for (Geometry geometry : entity.geometry()) {
+                if (geometry.bones() == null) {
+                    continue;
+                }
+                for (Bones bone : geometry.bones()) {
+                    if (bone.cubes() == null) {
+                        continue;
+                    }
+                    for (Cubes cube : bone.cubes()) {
+                        Uv uv = cube.uv();
+                        if (uv == null) {
+                            continue;
+                        }
+                        fixFace(uv.north());
+                        fixFace(uv.south());
+                        fixFace(uv.east());
+                        fixFace(uv.west());
+                        fixFace(uv.up());
+                        fixFace(uv.down());
+                    }
+                }
+            }
+        }
+    }
+
+    private static void fixFace(@Nullable North face) {
+        if (face != null) {
+            face.uvSize(fixSize(face.uvSize()));
+        }
+    }
+
+    private static void fixFace(@Nullable South face) {
+        if (face != null) {
+            face.uvSize(fixSize(face.uvSize()));
+        }
+    }
+
+    private static void fixFace(@Nullable East face) {
+        if (face != null) {
+            face.uvSize(fixSize(face.uvSize()));
+        }
+    }
+
+    private static void fixFace(@Nullable West face) {
+        if (face != null) {
+            face.uvSize(fixSize(face.uvSize()));
+        }
+    }
+
+    private static void fixFace(@Nullable Up face) {
+        if (face != null) {
+            face.uvSize(fixSize(face.uvSize()));
+        }
+    }
+
+    private static void fixFace(@Nullable Down face) {
+        if (face != null) {
+            face.uvSize(fixSize(face.uvSize()));
+        }
+    }
+
+    @Nullable
+    private static float[] fixSize(@Nullable float[] size) {
+        if (size == null || size.length < 2 || (size[0] != 0f && size[1] != 0f)) {
+            return size;
+        }
+        float[] fixed = size.clone();
+        if (fixed[0] == 0f) {
+            fixed[0] = 0.5f;
+        }
+        if (fixed[1] == 0f) {
+            fixed[1] = 0.5f;
+        }
+        return fixed;
     }
 
     /**
