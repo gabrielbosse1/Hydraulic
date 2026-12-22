@@ -498,6 +498,7 @@ public class ItemPackModule extends TexturePackModule<ItemPackModule> {
         // and may only write a baked variant. Read what it actually wrote rather than Deriving a
         // name here, since a geometry that does not exist makes the item render as empty.
         Set<String> geometries = new HashSet<>();
+        Map<String, Set<String>> geometrySlots = new HashMap<>();
         Path packPath = context.storage().pack();
         if (Files.isRegularFile(packPath)) {
             try (ZipFile zip = new ZipFile(packPath.toFile())) {
@@ -510,15 +511,30 @@ public class ItemPackModule extends TexturePackModule<ItemPackModule> {
                     }
 
                     try (InputStreamReader reader = new InputStreamReader(zip.getInputStream(entry), StandardCharsets.UTF_8)) {
-                        JsonObject file = JsonParser.parseReader(reader).getAsJsonObject();
+                        StringBuilder text = new StringBuilder();
+                        char[] buffer = new char[8192];
+                        int read;
+                        while ((read = reader.read(buffer)) != -1) {
+                            text.append(buffer, 0, read);
+                        }
+                        String json = text.toString();
+                        JsonObject file = JsonParser.parseString(json).getAsJsonObject();
                         JsonArray models = file.getAsJsonArray("minecraft:geometry");
                         if (models == null) {
                             continue;
                         }
+                        Set<String> slots = new HashSet<>();
+                        java.util.regex.Matcher matcher = java.util.regex.Pattern
+                                .compile("\"material_instance\"\\s*:\\s*\"([^\"]+)\"").matcher(json);
+                        while (matcher.find()) {
+                            slots.add(matcher.group(1));
+                        }
                         for (JsonElement model : models) {
                             JsonObject description = model.getAsJsonObject().getAsJsonObject("description");
                             if (description != null && description.has("identifier")) {
-                                geometries.add(description.get("identifier").getAsString());
+                                String identifier = description.get("identifier").getAsString();
+                                geometries.add(identifier);
+                                geometrySlots.put(identifier, slots);
                             }
                         }
                     } catch (Exception ignored) {
@@ -566,11 +582,11 @@ public class ItemPackModule extends TexturePackModule<ItemPackModule> {
                     .selectionBox(BoxComponent.emptyBox());
 
             Materials.Material material = this.blockItemMaterials.get(modelKey);
-            boolean hasDefault = false;
+            Set<String> supplied = new HashSet<>();
             if (material != null && !material.textures().isEmpty()) {
                 for (Map.Entry<String, String> texture : material.textures().entrySet()) {
                     String slot = texture.getKey().equals("particle") ? "*" : texture.getKey();
-                    hasDefault |= slot.equals("*");
+                    supplied.add(slot);
                     components.materialInstance(slot, MaterialInstance.builder()
                             .texture(PackUtil.getTextureName(texture.getValue()))
                             .renderMethod("opaque")
@@ -578,13 +594,21 @@ public class ItemPackModule extends TexturePackModule<ItemPackModule> {
                             .build());
                 }
             }
-            if (!hasDefault) {
-                // Bedrock needs a default material for faces with no named instance
-                String texture = material != null && !material.textures().isEmpty()
-                        ? material.textures().values().iterator().next()
-                        : modelKey.toString();
-                components.materialInstance("*", MaterialInstance.builder()
-                        .texture(PackUtil.getTextureName(texture))
+
+            // A model can name a slot the material data doesn't (EG backpacks reference "0" while
+            // their material only has "*"). Bedrock renders those faces with no texture - an
+            // invisible part of the model - so give every slot the geometry uses a material
+            String defaultTexture = material != null && !material.textures().isEmpty()
+                    ? material.textures().getOrDefault("particle", material.textures().values().iterator().next())
+                    : modelKey.toString();
+            Set<String> required = new HashSet<>(geometrySlots.getOrDefault(geoName, Set.of()));
+            required.add("*");
+            for (String slot : required) {
+                if (supplied.contains(slot)) {
+                    continue;
+                }
+                components.materialInstance(slot, MaterialInstance.builder()
+                        .texture(PackUtil.getTextureName(defaultTexture))
                         .renderMethod("opaque")
                         .faceDimming(true)
                         .build());
