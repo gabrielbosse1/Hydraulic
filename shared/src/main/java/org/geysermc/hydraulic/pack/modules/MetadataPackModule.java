@@ -20,15 +20,20 @@ import team.unnamed.creative.metadata.pack.PackMeta;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Collection;
 import java.util.List;
 import java.util.UUID;
 
 public class MetadataPackModule implements AssetExtractor<ModInfo>, AssetConverter<ModInfo, Manifest>, AssetCombiner<Manifest> {
     private final ModInfo modInfo;
+    // The Hydraulic mod's roots, folded into the pack version so a Hydraulic update busts the
+    // client's cached copy even when the mod's own content didn't change
+    private final Collection<Path> hydraulicRoots;
 
-    public MetadataPackModule(ModInfo modInfo) {
+    public MetadataPackModule(ModInfo modInfo, Collection<Path> hydraulicRoots) {
         this.modInfo = modInfo;
+        this.hydraulicRoots = hydraulicRoots;
     }
 
     @Override
@@ -48,9 +53,13 @@ public class MetadataPackModule implements AssetExtractor<ModInfo>, AssetConvert
         // Block culling rules need 1.21.80, and block texture variations are documented as needing 1.21.110
         header.minEngineVersion(new float[] { 1, 21, 110 });
 
-        // Generate the pack uuid from the mod and Hydraulic, so a changed pack gets a new uuid and Bedrock clients download it
-        String packUuid = PackUtil.getPackUUID(mod).toString();
+        // Derive the uuid and the version from one pass over the mod's roots; the Hydraulic
+        // roots are folded into the version too, so a Hydraulic update regenerates the pack
+        // and busts the client's cache even when the mod's own content didn't change
+        PackUtil.ModPackIds packIds = PackUtil.getModPackIds(mod.roots(), hydraulicRoots);
+        String packUuid = packIds.uuid().toString();
         header.uuid(packUuid);
+        header.version(packIds.version());
 
         // Generate module uuid based on type
         for (Modules module : manifest.modules()) {

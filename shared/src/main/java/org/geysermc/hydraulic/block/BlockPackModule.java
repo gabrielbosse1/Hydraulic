@@ -1,7 +1,11 @@
 package org.geysermc.hydraulic.block;
 
 import com.google.auto.service.AutoService;
+import com.google.gson.Gson;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import net.kyori.adventure.key.Key;
 import net.minecraft.commands.arguments.blocks.BlockStateParser;
 import net.minecraft.core.BlockPos;
@@ -45,16 +49,25 @@ import org.geysermc.hydraulic.pack.context.PackEventContext;
 import org.geysermc.hydraulic.pack.context.PackPostProcessContext;
 import org.geysermc.hydraulic.pack.context.PackPreProcessContext;
 import org.geysermc.hydraulic.storage.ModStorage;
+import org.geysermc.hydraulic.util.BlockModelUtil;
 import org.geysermc.hydraulic.util.GeoUtil;
+import org.geysermc.hydraulic.util.GeometryNaming;
 import org.geysermc.hydraulic.util.ImageUtil;
+import org.geysermc.hydraulic.util.ObjModelUtil;
 import org.geysermc.hydraulic.util.PackUtil;
+import org.geysermc.hydraulic.util.PartModelUtil;
 import org.geysermc.hydraulic.util.SingletonBlockGetter;
 import org.geysermc.pack.bedrock.resource.BedrockResourcePack;
 import org.geysermc.pack.bedrock.resource.Sounds;
+import org.geysermc.pack.bedrock.resource.models.entity.ModelEntity;
+import org.geysermc.pack.bedrock.resource.models.entity.modelentity.Geometry;
+import org.geysermc.pack.bedrock.resource.models.entity.modelentity.geometry.Bones;
+import org.geysermc.pack.bedrock.resource.models.entity.modelentity.geometry.bones.Cubes;
 import org.geysermc.pack.converter.type.model.ModelStitcher;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import team.unnamed.creative.ResourcePack;
+import team.unnamed.creative.base.CubeFace;
 import team.unnamed.creative.blockstate.Condition;
 import team.unnamed.creative.blockstate.MultiVariant;
 import team.unnamed.creative.blockstate.Selector;
@@ -67,10 +80,17 @@ import team.unnamed.creative.model.ModelTexture;
 import team.unnamed.creative.model.ModelTextures;
 import team.unnamed.creative.texture.Texture;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.OutputStreamWriter;
+import java.io.Writer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -79,21 +99,27 @@ import java.util.function.BiFunction;
 
 @AutoService(PackModule.class)
 public class BlockPackModule extends PackModule<BlockPackModule> {
+    private static final Gson GSON = new Gson();
     private static final String STATE_CONDITION = "query.block_property('%s') == %s";
     // TODO: Use destructible_by_mining false for unbreakable blocks once Geyser's API supports it
     private static final float UNBREAKABLE_DESTROY_TIME = 1_000_000f;
-    // Render methods without backface culling
-    private static final Set<String> DOUBLE_SIDED_RENDER_METHODS = Set.of("double_sided", "alpha_test", "alpha_test_to_opaque");
+    // Bedrock drops a block geometry whose boxes leave (-0.875, -0.875, -0.875) to
+    // (1.875, 1.875, 1.875) in block units, measured from the block's own corner; the output
+    // geometry sits on the block's bottom centre, which puts that at -22 to 22 on x and z and
+    // -14 to 30 on y. It also drops one whose boxes span more than 30 model units along an axis.
+    private static final float MIN_BOUND_XZ = -22f;
+    private static final float MAX_BOUND_XZ = 22f;
+    private static final float MIN_BOUND_Y = -14f;
+    private static final float MAX_BOUND_Y = 30f;
+    private static final float MAX_SPAN = 30f;
 
     private final Map<String, StateDefinition> blockStates = new HashMap<>();
     private final Set<String> emptyModels = new HashSet<>();
     private final Set<String> bakedModels = new HashSet<>();
     private final Map<String, String> renderMethods = new HashMap<>();
-    // Culling rule identifier -> culling rules
-    private final Map<String, CullingRule> cullingRules = new HashMap<>();
-    // Geometry -> culling rule identifier
-    private final Map<Key, String> geometryCulling = new HashMap<>();
     private final TextureVariations textureVariations = new TextureVariations();
+    // Namespace -> last model path segments more than one model reuses, see GeometryNaming
+    private final Map<String, Set<String>> sharedSegments = new HashMap<>();
 
     public BlockPackModule() {
         this.listenOn(GeyserDefineCustomBlocksEvent.class, this::onDefineCustomBlocks);
@@ -126,6 +152,24 @@ public class BlockPackModule extends PackModule<BlockPackModule> {
             this.blockStates.put(blockState.key().toString(), new StateDefinition(blockState, context.modelProvider()));
         }
 
+        // The model JSONs can carry fields creative doesn't parse, EG a mod's texture reference,
+        // so fill in the textures those point at and rebuild the models that assemble their
+        // geometry from part models, before building the materials
+        processModdedModels(context);
+
+        // The converter names a geometry after a model key's last path segment, so models that
+        // reuse a segment across nested folders would overwrite each other. Work out which
+        // segments are shared across this mod's models, the same set the converter sees, so the
+        // geometry references below resolve to the unique names the converter writes, see
+        // GeometryNaming and CustomModelConverter
+        Map<String, List<Key>> modelsByNamespace = new HashMap<>();
+        for (Model model : context.assets(ResourcePack::models)) {
+            modelsByNamespace.computeIfAbsent(model.key().namespace(), k -> new ArrayList<>()).add(model.key());
+        }
+        for (Map.Entry<String, List<Key>> entry : modelsByNamespace.entrySet()) {
+            this.sharedSegments.put(entry.getKey(), GeometryNaming.sharedSegments(entry.getValue()));
+        }
+
         ModStorage storage = context.storage();
         if (storage.materials().materials().isEmpty()) {
             PackLogListener packLogListener = new PackLogListener(context.logger());
@@ -150,8 +194,6 @@ public class BlockPackModule extends PackModule<BlockPackModule> {
         for (Block block : blocks) {
             Identifier blockLocation = registry.getKey(block);
             Map<BlockState, Model> stateModels = new HashMap<>();
-            Map<Key, Key> geometryCullingKeys = new HashMap<>(); // Geometry -> culling key
-            Map<Key, Model> cullingModels = new HashMap<>(); // Culling key -> model
             for (BlockState state : block.getStateDefinition().getPossibleStates()) {
                 ModelDefinition definition = getModel(context, blockLocation, state);
                 if (definition == null) {
@@ -175,65 +217,144 @@ public class BlockPackModule extends PackModule<BlockPackModule> {
                     continue;
                 }
 
-                Model stitchedModel = new ModelStitcher(context.modelProvider(), model, new PackLogListener(context.logger())).stitch();
-
                 // Track which uvlocked variants get baked geometry (generated in CustomModelConverter)
                 Variant variant = definition.variant();
-                Model geometryModel = stitchedModel;
-                Key geometryKey = key;
-
-                // Models inheriting the same elements share culling rules
-                Key cullingKey = definition.elementsSource(context.modelProvider());
-                if (UvLockBaker.needsBaking(variant) && UvLockBaker.canBake(stitchedModel)) {
-                    geometryKey = UvLockBaker.bakedKey(key, variant.x(), variant.y());
-                    cullingKey = UvLockBaker.bakedKey(cullingKey, variant.x(), variant.y());
-                    bakedModels.add(geometryKey.toString());
-
-                    Model bakedModel = UvLockBaker.bake(stitchedModel, variant.x(), variant.y());
-                    if (bakedModel != null) {
-                        geometryModel = bakedModel;
-                    }
+                if (UvLockBaker.needsBaking(variant) && UvLockBaker.canBake(
+                        new ModelStitcher(context.modelProvider(), model, new PackLogListener(context.logger())).stitch())) {
+                    bakedModels.add(UvLockBaker.bakedKey(key, variant.x(), variant.y()).toString());
                 }
 
                 // Check if the model is empty
+                Model stitchedModel = new ModelStitcher(context.modelProvider(), model, new PackLogListener(context.logger())).stitch();
                 if (stitchedModel.elements().isEmpty()) {
                     emptyModels.add(key.toString());
                     continue;
                 }
-
-                geometryCullingKeys.put(geometryKey, cullingKey);
-                cullingModels.put(cullingKey, geometryModel);
             }
 
             // Bedrock needs every material instance of a block to share one render method, so pick it across all states
             String renderMethod = getRenderMethod(block, stateModels, storage.materials(), textureTransparency);
             renderMethods.put(blockLocation.toString(), renderMethod);
 
-            // Without backface culling, faces against neighbours show through the block
-            if (!DOUBLE_SIDED_RENDER_METHODS.contains(renderMethod)) {
-                continue;
-            }
-
-            boolean leaves = block instanceof LeavesBlock;
-            for (Map.Entry<Key, Key> entry : geometryCullingKeys.entrySet()) {
-                String cullingId = CullingRules.identifier(entry.getValue());
-
-                // Already in the Hydraulic pack
-                boolean vanillaLeaves = leaves && entry.getValue().equals(CullingRules.VANILLA_LEAVES_MODEL);
-                if (!vanillaLeaves && !cullingRules.containsKey(cullingId)) {
-                    JsonObject rules = CullingRules.create(cullingId, cullingModels.get(entry.getValue()), leaves);
-                    if (rules == null) {
-                        continue;
-                    }
-
-                    cullingRules.put(cullingId, new CullingRule(context.mod().id(), rules));
-                }
-
-                geometryCulling.put(entry.getKey(), cullingId);
-            }
         }
 
         storage.save();
+    }
+
+    /**
+     * Processes the models whose JSON carries a field creative doesn't parse, EG a mod's own
+     * model type that points at the texture the mod assembles the model with. Such a model has
+     * no elements and no texture variables, so fill in the texture as the block's material -
+     * without this the block has no material and renders with a missing texture - and rebuild
+     * the model from the part models the mod assembles the block with, if it references any, so
+     * the block renders as the same 3D model Java does instead of an empty model. Models that
+     * load their geometry from an OBJ mesh are rebuilt from the mesh instead, see
+     * {@link ObjModelUtil}.
+     */
+    private void processModdedModels(@NotNull PackPreProcessContext<BlockPackModule> context) {
+        // Only walk the mod's model files once, to work out which of its models are part models
+        Set<Key> modModelKeys = BlockModelUtil.modelKeys(context.mod(), context.logger());
+        for (Model model : context.assets(ResourcePack::models)) {
+            // Only models without elements can need rebuilding; a model with elements is already
+            // complete, and reading the raw JSON of every model would be wasteful
+            if (!model.elements().isEmpty()) {
+                continue;
+            }
+
+            Key key = model.key();
+            String value = key.value();
+            String namespace = key.namespace();
+            // The key's value is the model's path under the models folder, EG block/foo/bar, so
+            // the raw JSON is read from that path rather than from its first and last segments,
+            // which would drop the folders in between
+            JsonObject json = BlockModelUtil.rawModel(context.mod(), context.logger(), namespace, value);
+            if (json == null) {
+                continue;
+            }
+
+            // A model that loads its geometry from an OBJ mesh has no elements, even though it
+            // may carry texture variables, so rebuild it from the mesh, see ObjModelUtil
+            if (ObjModelUtil.isObjModel(json)) {
+                try {
+                    Model converted = ObjModelUtil.convert(model, json, context.mod().roots(), context.modelProvider(), context.logger());
+                    if (converted != null) {
+                        context.logger().debug("Rebuilt {} from its OBJ mesh with {} elements", key, converted.elements().size());
+                        replaceModel(context, converted);
+                    }
+                } catch (Exception e) {
+                    // A mesh that can't be converted just keeps its empty model
+                    context.logger().warn("Failed to rebuild {} from its OBJ mesh", key, e);
+                }
+
+                continue;
+            }
+
+            if (!model.textures().variables().isEmpty()) {
+                continue;
+            }
+
+            // A particle-only model carries no geometry at all, only the texture the game uses
+            // for breaking effects, and a blockstate can point straight at one, EG Create's
+            // valve handles. The block's real model sits at the same path without the
+            // particle suffix, so rebuild the empty model from that instead of leaving the
+            // block invisible
+            if (value.startsWith("block/") && value.endsWith("_particle") && isParticleOnly(json)) {
+                String realValue = value.substring(0, value.length() - "_particle".length());
+                Model real = context.modelProvider().model(Key.key(namespace, realValue));
+                if (real != null) {
+                    // The real model can inherit its elements from a parent, so stitch it to
+                    // get the geometry it actually draws
+                    Model stitched = new ModelStitcher(context.modelProvider(), real, new PackLogListener(context.logger())).stitch();
+                    if (stitched != null && !stitched.elements().isEmpty()) {
+                        context.logger().debug("Rebuilding particle-only model {} from {}", key, real.key());
+                        replaceModel(context, stitched.toBuilder().key(key).build());
+                        continue;
+                    }
+                }
+            }
+
+            String texture = BlockModelUtil.textureField(context.mod(), json);
+            if (texture == null) {
+                continue;
+            }
+
+            context.logger().debug("Filling in texture {} for block model {}", texture, key);
+            context.storage().materials().addMaterial(key.toString(), new Materials.Material(
+                Map.of("*", texture),
+                Set.of()
+            ));
+
+            Model assembled = PartModelUtil.assemble(model, modModelKeys, context.modelProvider(), texture, context.logger());
+            if (assembled != null) {
+                context.logger().debug("Rebuilt {} from part models", key);
+                replaceModel(context, assembled);
+            }
+        }
+    }
+
+    /**
+     * Replaces a model in the mod's pack with a rebuilt one, so the shared model provider - which
+     * reads from these same packs - resolves the rebuilt model. The model converters resolve
+     * their base models through the provider too, so they write the rebuilt geometry instead of
+     * dropping the element-less model.
+     */
+    private static void replaceModel(@NotNull PackPreProcessContext<BlockPackModule> context, @NotNull Model model) {
+        for (ResourcePack pack : context.packs()) {
+            pack.model(model);
+        }
+    }
+
+    /**
+     * Checks whether a model JSON is particle-only: it carries nothing but a texture reference,
+     * with no elements and no parent, so it draws no geometry at all. These exist so a mod can
+     * point a blockstate at the texture the game uses for breaking effects without drawing a
+     * block, EG Create's valve handles.
+     *
+     * @param json the model's raw JSON
+     * @return true if the model has no geometry and no parent
+     */
+    private static boolean isParticleOnly(@NotNull JsonObject json) {
+        return !json.has("elements") && !json.has("parent");
     }
 
     /**
@@ -285,6 +406,9 @@ public class BlockPackModule extends PackModule<BlockPackModule> {
             bedrockPack.sounds(blockSounds);
         }
 
+        // Runs first so the display transform patches below re-serialise the fitted geometry
+        fitGeometries(bedrockPack);
+
         for (Texture texture : assets.textures()) {
             Key key = texture.key();
             String value = key.value();
@@ -304,16 +428,451 @@ public class BlockPackModule extends PackModule<BlockPackModule> {
             }
         }
 
-        for (Map.Entry<String, CullingRule> entry : cullingRules.entrySet()) {
-            if (!entry.getValue().modId().equals(context.mod().id())) {
-                continue;
-            }
-
-            bedrockPack.addExtraFile(entry.getValue().rules(), CullingRules.path(entry.getKey()));
-        }
+        addDisplayTransforms(context);
+        fixBackpackOrientation(context);
 
         // Blocks with weighted variants that only differ in textures pick one per position
         this.textureVariations.addTo(context.mod().id(), bedrockPack);
+    }
+
+    /**
+     * Brings every block geometry into the space Bedrock draws block models in. Java accepts
+     * elements from -16 to 32 on each axis, but Bedrock drops a geometry whose boxes leave
+     * (-0.875, -0.875, -0.875) to (1.875, 1.875, 1.875) in block units - measured from the
+     * block's own corner, which puts the output geometry's bottom centre at -22 to 22 on x and
+     * z and -14 to 30 on y - or whose boxes span more than 30 model units along an axis, and a
+     * dropped geometry takes every block that uses it down with it, see issue #11. Models that
+     * ship their element bounds the wrong way round also reach the converter as cubes with a
+     * negative size, which Bedrock has no defined behaviour for, so those are flipped back to
+     * the box they already describe.
+     *
+     * @param bedrockPack the pack whose block geometries should be fitted
+     */
+    private void fitGeometries(@NotNull BedrockResourcePack bedrockPack) {
+        for (ModelEntity entity : bedrockPack.blockModels().values()) {
+            if (entity.geometry() == null) {
+                continue;
+            }
+
+            for (Geometry geometry : entity.geometry()) {
+                fitGeometry(geometry);
+            }
+        }
+    }
+
+    /**
+     * Fits a single geometry: flips negative box sizes the right way round, scales the whole
+     * thing down if it spans more than {@link #MAX_SPAN} model units, then nudges it back
+     * inside the render bounds. The scale is uniform and every pivot moves with it, so cube
+     * and bone rotations keep pointing the same way.
+     *
+     * @param geometry the geometry to fit
+     */
+    private static void fitGeometry(@NotNull Geometry geometry) {
+        List<Bones> bones = geometry.bones();
+        if (bones == null || bones.isEmpty()) {
+            return;
+        }
+
+        // An element whose from sits past its to converts to a cube with a negative size; the
+        // box it describes is the same either way round, so flip it back before measuring
+        for (Bones bone : bones) {
+            if (bone.cubes() == null) {
+                continue;
+            }
+
+            for (Cubes cube : bone.cubes()) {
+                float[] origin = cube.origin();
+                float[] size = cube.size();
+                if (origin == null || size == null || origin.length < 3 || size.length < 3) {
+                    continue;
+                }
+
+                boolean flipped = false;
+                for (int axis = 0; axis < 3; axis++) {
+                    if (size[axis] < 0) {
+                        origin[axis] += size[axis];
+                        size[axis] = -size[axis];
+                        flipped = true;
+                    }
+                }
+
+                if (flipped) {
+                    cube.origin(origin);
+                    cube.size(size);
+                }
+            }
+        }
+
+        float[] bounds = measure(bones);
+        if (bounds == null) {
+            return;
+        }
+
+        float scale = 1f;
+        for (int axis = 0; axis < 3; axis++) {
+            float span = bounds[axis + 3] - bounds[axis];
+            if (span > MAX_SPAN) {
+                scale = Math.min(scale, MAX_SPAN / span);
+            }
+        }
+
+        if (scale < 1f) {
+            // Keep the horizontal centre and the lowest point where they are: blocks line up
+            // with their neighbours sideways and sit on the ground underneath
+            float anchorX = (bounds[0] + bounds[3]) / 2f;
+            float anchorY = bounds[1];
+            float anchorZ = (bounds[2] + bounds[5]) / 2f;
+            transform(bones, scale, 0f, 0f, 0f, anchorX, anchorY, anchorZ);
+
+            bounds = measure(bones);
+            if (bounds == null) {
+                return;
+            }
+        }
+
+        float dx = fitDelta(bounds[0], bounds[3], MIN_BOUND_XZ, MAX_BOUND_XZ);
+        float dy = fitDelta(bounds[1], bounds[4], MIN_BOUND_Y, MAX_BOUND_Y);
+        float dz = fitDelta(bounds[2], bounds[5], MIN_BOUND_XZ, MAX_BOUND_XZ);
+        if (dx != 0 || dy != 0 || dz != 0) {
+            transform(bones, 1f, dx, dy, dz, 0f, 0f, 0f);
+        }
+    }
+
+    /**
+     * Measures the axis aligned box every cube of a geometry fills.
+     *
+     * @param bones the geometry's bones
+     * @return min x, min y, min z, max x, max y, max z, or null if there is nothing to draw
+     */
+    @Nullable
+    private static float[] measure(@NotNull List<Bones> bones) {
+        float minX = Float.POSITIVE_INFINITY;
+        float minY = Float.POSITIVE_INFINITY;
+        float minZ = Float.POSITIVE_INFINITY;
+        float maxX = Float.NEGATIVE_INFINITY;
+        float maxY = Float.NEGATIVE_INFINITY;
+        float maxZ = Float.NEGATIVE_INFINITY;
+        boolean hasBoxes = false;
+
+        for (Bones bone : bones) {
+            if (bone.cubes() == null) {
+                continue;
+            }
+
+            for (Cubes cube : bone.cubes()) {
+                float[] origin = cube.origin();
+                float[] size = cube.size();
+                if (origin == null || size == null || origin.length < 3 || size.length < 3) {
+                    continue;
+                }
+
+                hasBoxes = true;
+                minX = Math.min(minX, origin[0]);
+                minY = Math.min(minY, origin[1]);
+                minZ = Math.min(minZ, origin[2]);
+                maxX = Math.max(maxX, origin[0] + size[0]);
+                maxY = Math.max(maxY, origin[1] + size[1]);
+                maxZ = Math.max(maxZ, origin[2] + size[2]);
+            }
+        }
+
+        return hasBoxes ? new float[] { minX, minY, minZ, maxX, maxY, maxZ } : null;
+    }
+
+    /**
+     * Moves and scales every point a geometry rotates around, plus every box it draws. The
+     * scale stays uniform because that is what keeps a rotated cube's corners on the same
+     * arc; a per axis scale would shear them.
+     *
+     * @param bones the geometry's bones
+     * @param scale the scale to apply
+     * @param dx the x movement to apply after scaling
+     * @param dy the y movement to apply after scaling
+     * @param dz the z movement to apply after scaling
+     * @param anchorX the x point the scale happens around
+     * @param anchorY the y point the scale happens around
+     * @param anchorZ the z point the scale happens around
+     */
+    private static void transform(@NotNull List<Bones> bones, float scale,
+                                  float dx, float dy, float dz,
+                                  float anchorX, float anchorY, float anchorZ) {
+        for (Bones bone : bones) {
+            float[] pivot = bone.pivot();
+            if (pivot != null && pivot.length >= 3) {
+                bone.pivot(transform(pivot, scale, dx, dy, dz, anchorX, anchorY, anchorZ));
+            }
+
+            if (bone.cubes() == null) {
+                continue;
+            }
+
+            for (Cubes cube : bone.cubes()) {
+                float[] origin = cube.origin();
+                if (origin != null && origin.length >= 3) {
+                    cube.origin(transform(origin, scale, dx, dy, dz, anchorX, anchorY, anchorZ));
+                }
+
+                float[] cubePivot = cube.pivot();
+                if (cubePivot != null && cubePivot.length >= 3) {
+                    cube.pivot(transform(cubePivot, scale, dx, dy, dz, anchorX, anchorY, anchorZ));
+                }
+
+                float[] size = cube.size();
+                if (size != null && size.length >= 3) {
+                    cube.size(new float[] { size[0] * scale, size[1] * scale, size[2] * scale });
+                }
+
+                Float inflate = cube.inflate();
+                if (inflate != null) {
+                    cube.inflate(inflate * scale);
+                }
+            }
+        }
+    }
+
+    private static float[] transform(@NotNull float[] point, float scale,
+                                     float dx, float dy, float dz,
+                                     float anchorX, float anchorY, float anchorZ) {
+        return new float[] {
+            anchorX + (point[0] - anchorX) * scale + dx,
+            anchorY + (point[1] - anchorY) * scale + dy,
+            anchorZ + (point[2] - anchorZ) * scale + dz
+        };
+    }
+
+    private static float fitDelta(float min, float max, float boundMin, float boundMax) {
+        // After the scale the span is never wider than the bounds, so at most one side is out
+        if (min < boundMin) {
+            return boundMin - min;
+        }
+        if (max > boundMax) {
+            return boundMax - max;
+        }
+        return 0;
+    }
+
+    /**
+     * Writes Java model display transforms into each block geometry, so the item form of a block
+     * matches the orientation Java uses in the inventory and in hand. Bedrock 1.21.30 changed the
+     * default gui {@code item_display_transforms} rotation from {@code [30, 225, 0]} to
+     * {@code [30, 45, 0]}, so a geometry that doesn't set the field itself renders facing the
+     * wrong way. The pack library's geometry schema has no usable field for this, so the geometry
+     * model the converter already built is patched with the transform as extra JSON; the pack
+     * writes extra files after the geometries, so the patched file wins.
+     */
+    private void addDisplayTransforms(@NotNull PackPostProcessContext<BlockPackModule> context) {
+        BedrockResourcePack bedrockPack = context.bedrockResourcePack();
+        Map<String, ModelEntity> blockModels = bedrockPack.blockModels();
+
+        // The mod's own block models, whether or not a blockstate points at them; dynamic
+        // renderers use models no blockstate references, and those still need their display
+        Set<Key> modelKeys = new HashSet<>();
+        for (Model model : context.javaResourcePack().models()) {
+            modelKeys.add(model.key());
+        }
+
+        for (Key key : modelKeys) {
+            Model model = context.modelProvider().model(key);
+            if (model == null) {
+                continue;
+            }
+
+            // A model with no elements renders as Bedrock's full block geometry, which has no
+            // place for a transform, so it gets no transform here
+            Model stitched = new ModelStitcher(context.modelProvider(), model, new PackLogListener(context.logger())).stitch();
+            if (stitched == null || stitched.elements().isEmpty()) {
+                continue;
+            }
+
+            String geometryPath = GeometryNaming.geometryPath(key, sharedSegments.getOrDefault(key.namespace(), Set.of()));
+            if (geometryPath == null) {
+                continue;
+            }
+
+            // Uvlocked variants use geometry with the rotation already baked in, so a display
+            // transform on top would rotate them twice, see UvLockBaker
+            if (hasBakedVariant(key)) {
+                continue;
+            }
+
+            // The converter keys its geometry models by the file path, see ModelConverter
+            ModelEntity entity = blockModels.get(geometryPath);
+            if (entity == null) {
+                continue;
+            }
+
+            // The model only carries its own display, so stitch it to inherit the display from
+            // its parents, the way Java resolves an item's display
+            JsonObject transforms = ItemDisplayTransforms.create(stitched);
+            if (transforms == null) {
+                continue;
+            }
+
+            // Don't clobber a transform a mod already wrote into its own geometry
+            boolean hasTransforms = false;
+            if (entity.geometry() != null) {
+                for (Geometry geometry : entity.geometry()) {
+                    if (geometry.itemDisplayTransforms() != null) {
+                        hasTransforms = true;
+                        break;
+                    }
+                }
+            }
+
+            if (hasTransforms) {
+                continue;
+            }
+
+            byte[] patched = patchGeometry(entity, transforms);
+            if (patched != null) {
+                bedrockPack.addExtraFile(patched, geometryPath);
+            }
+        }
+    }
+
+    /**
+     * Checks whether a block model has a uvlock-baked variant, whose geometry carries a rotation
+     * baked into the model itself.
+     *
+     * @param key the block model key
+     * @return whether the model has a baked variant
+     */
+    private boolean hasBakedVariant(@NotNull Key key) {
+        for (String bakedKey : this.bakedModels) {
+            if (bakedKey.startsWith(key.value() + "_uvlock_")) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Turns the backpack geometries a half turn around Y. The backpack is a dynamic model with
+     * no blockstate, so {@link #addDisplayTransforms} never reaches it and the geometry renders
+     * with the client's default gui rotation. Bedrock 1.21.30 changed that default from
+     * {@code [30, 225, 0]} to {@code [30, 45, 0]}, which leaves the backpack facing the wrong
+     * way in the inventory, so the gui rotation gets the half turn back.
+     */
+    private void fixBackpackOrientation(@NotNull PackPostProcessContext<BlockPackModule> context) {
+        BedrockResourcePack bedrockPack = context.bedrockResourcePack();
+        Map<String, ModelEntity> blockModels = bedrockPack.blockModels();
+
+        for (Map.Entry<String, ModelEntity> entry : blockModels.entrySet()) {
+            String geometryPath = entry.getKey();
+            if (!geometryPath.startsWith("models/blocks/backpack")) {
+                continue;
+            }
+
+            ModelEntity entity = entry.getValue();
+            byte[] patched = patchGeometry(entity, backpackTransforms());
+            if (patched != null) {
+                bedrockPack.addExtraFile(patched, geometryPath);
+            }
+        }
+    }
+
+    /**
+     * Builds the gui transform Bedrock would apply by default, with the half turn 1.21.30 added
+     * on top removed again, so the backpack faces the same way it does in Java.
+     *
+     * @return the item display transforms
+     */
+    @NotNull
+    private static JsonObject backpackTransforms() {
+        JsonObject transforms = new JsonObject();
+        JsonObject gui = new JsonObject();
+        gui.add("translation", vector(0, 0, 0));
+        gui.add("rotation", vector(30, 225, 0));
+        gui.add("scale", vector(0.625f, 0.625f, 0.625f));
+        transforms.add("gui", gui);
+        return transforms;
+    }
+
+    private static JsonArray vector(float x, float y, float z) {
+        JsonArray array = new JsonArray();
+        array.add(x);
+        array.add(y);
+        array.add(z);
+        return array;
+    }
+
+    /**
+     * Builds the geometry JSON with the item display transforms added.
+     *
+     * @param entity the geometry the converter built for the block model
+     * @param transforms the item display transforms to add
+     * @return the patched JSON, or null if the geometry could not be built
+     */
+    @Nullable
+    private static byte[] patchGeometry(@NotNull ModelEntity entity, @NotNull JsonObject transforms) {
+        try {
+            ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+            try (Writer writer = new OutputStreamWriter(buffer, StandardCharsets.UTF_8)) {
+                GSON.toJson(entity, writer);
+            }
+
+            JsonObject geometryFile = JsonParser.parseString(buffer.toString(StandardCharsets.UTF_8)).getAsJsonObject();
+            // The transforms are a property of each geometry, not of the file; a stray root key
+            // makes Bedrock reject the whole file
+            JsonArray geometries = geometryFile.getAsJsonArray("minecraft:geometry");
+            if (geometries == null || geometries.isEmpty()) {
+                return null;
+            }
+
+            for (JsonElement element : geometries) {
+                if (!element.isJsonObject()) {
+                    continue;
+                }
+
+                JsonObject geometry = element.getAsJsonObject();
+                if (geometry.get("item_display_transforms") == null) {
+                    geometry.add("item_display_transforms", transforms);
+                }
+
+                stripEmptyBoneContainers(geometry);
+            }
+
+            return GSON.toJson(geometryFile).getBytes(StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            // A geometry that fails to patch just keeps the default orientation
+            return null;
+        }
+    }
+
+    /**
+     * Drops the empty {@code texture_meshes} and {@code locators} containers the library's
+     * serializer adds to every bone. The converter's own geometry files never carry these
+     * keys, and Bedrock's schema rejects a file whose bones hold an empty texture_meshes
+     * array - the client then drops the whole geometry, which leaves every block that uses
+     * it invisible. An empty container carries no data, so removing it restores the shape
+     * the files have when the patch step never touches them.
+     *
+     * @param geometry the geometry entry to clean
+     */
+    private static void stripEmptyBoneContainers(@NotNull JsonObject geometry) {
+        JsonArray bones = geometry.getAsJsonArray("bones");
+        if (bones == null) {
+            return;
+        }
+
+        for (JsonElement element : bones) {
+            if (!element.isJsonObject()) {
+                continue;
+            }
+
+            JsonObject bone = element.getAsJsonObject();
+            JsonElement textureMeshes = bone.get("texture_meshes");
+            if (textureMeshes != null && textureMeshes.isJsonArray() && textureMeshes.getAsJsonArray().isEmpty()) {
+                bone.remove("texture_meshes");
+            }
+
+            JsonElement locators = bone.get("locators");
+            if (locators != null && locators.isJsonObject() && locators.getAsJsonObject().isEmpty()) {
+                bone.remove("locators");
+            }
+        }
     }
 
     @Override
@@ -348,7 +907,13 @@ public class BlockPackModule extends PackModule<BlockPackModule> {
                             .map(StringRepresentable::getSerializedName)
                             .toList());
                 } else {
-                    throw new IllegalArgumentException("Unknown property type: " + property.getClass().getName());
+                    // The property's values can't be mapped to a Bedrock property type, but its
+                    // serialized name still matches blockstates, so register it as a string with
+                    // only the default value known - the block won't vary per state, but it will
+                    // at least render
+                    context.logger().warn("Unknown property type {} on block {}, treating as string property",
+                            property.getClass().getName(), blockLocation);
+                    builder.stringProperty(property.getName(), List.of(stateValue(property, defaultState)));
                 }
             }
 
@@ -400,14 +965,25 @@ public class BlockPackModule extends PackModule<BlockPackModule> {
                     // Fluids have no block model, so use the shared geometry for the fluid height
                     componentsBuilder.geometry(GeometryComponent.builder()
                             .identifier(GeoUtil.fluidGeometry(state.getValue(LiquidBlock.LEVEL)))
-                            .culling(CullingRules.FLUID)
                             .build());
                 } else if (!isUnitCube(model.parent())) {
                     String namespace = geometryKey.namespace();
-                    String value = geometryKey.value();
 
-                    String geoKey = value.substring(value.lastIndexOf('/') + 1);
-                    String geoName = "geometry." + (namespace.equals(Key.MINECRAFT_NAMESPACE) ? "" : namespace + ".") + geoKey;
+                    // The converter may have given a model whose last segment is shared with
+                    // another a folder-prefixed geometry name, so resolve the same unique name
+                    // here, see GeometryNaming. Baked keys carry a rotation suffix that is never
+                    // shared, so they keep their plain segment
+                    String geoName;
+                    if (namespace.equals(Key.MINECRAFT_NAMESPACE)) {
+                        // A mod blockstate can point straight at a vanilla model (EG create:lectern_controller
+                        // uses minecraft:block/lectern), but the converter only writes geometries for the
+                        // mod's own models. Referencing geometry.lectern then leaves Bedrock with a dangling
+                        // handle and the block renders as empty, so use the shared cube instead.
+                        geoName = GeoUtil.CUBE_GEOMETRY;
+                    } else {
+                        String geoKey = GeometryNaming.geometrySegment(geometryKey, sharedSegments.getOrDefault(namespace, Set.of()));
+                        geoName = "geometry." + namespace + "." + geoKey;
+                    }
 
                     if (empty) {
                         // Dont warn for particle-only models as they are intentionally empty
@@ -419,13 +995,11 @@ public class BlockPackModule extends PackModule<BlockPackModule> {
 
                     componentsBuilder.geometry(GeometryComponent.builder()
                             .identifier(geoName)
-                            .culling(geometryCulling.get(geometryKey))
                             .build());
                 } else if (Arrays.stream(Direction.values()).allMatch(direction -> state.skipRendering(state, direction))) {
                     // Java hides every face against the same block (e.g. glass), which needs a culling rule full_block ignores
                     componentsBuilder.geometry(GeometryComponent.builder()
                             .identifier(GeoUtil.CUBE_GEOMETRY)
-                            .culling(CullingRules.CUBE)
                             .build());
                 } else {
                     componentsBuilder.geometry(GeometryComponent.builder()
@@ -541,7 +1115,9 @@ public class BlockPackModule extends PackModule<BlockPackModule> {
                     } else if (property instanceof EnumProperty<?> enumProperty) {
                         stateBuilder.stringProperty(enumProperty.getName(), state.getValue(enumProperty).getSerializedName());
                     } else {
-                        throw new IllegalArgumentException("Unknown property type: " + property.getClass().getName());
+                        // Same fallback as the property registration above; the block registers
+                        // with the default value so this state's value doesn't vary on Bedrock
+                        stateBuilder.stringProperty(property.getName(), stateValue(property, state));
                     }
                 }
 
@@ -962,6 +1538,22 @@ public class BlockPackModule extends PackModule<BlockPackModule> {
         values.remove(defaultValue);
         values.addFirst(defaultValue);
         return values;
+    }
+
+    /**
+     * Gets the serialized name of a property's value on a state, used when the property type
+     * has no Bedrock equivalent and is registered as a string instead.
+     *
+     * @param property the property
+     * @param state the state to read the value from
+     * @return the serialized value
+     */
+    private static String stateValue(@NotNull Property<?> property, @NotNull BlockState state) {
+        Object value = state.getValue(property);
+        if (value instanceof StringRepresentable representable) {
+            return representable.getSerializedName();
+        }
+        return value.toString();
     }
 
     /**

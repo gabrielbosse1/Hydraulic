@@ -17,6 +17,7 @@ import org.geysermc.hydraulic.pack.context.PackEventContext;
 import org.geysermc.hydraulic.pack.context.PackPostProcessContext;
 import org.geysermc.hydraulic.pack.context.PackPreProcessContext;
 import org.geysermc.hydraulic.pack.converter.CustomModelConverter;
+import org.geysermc.hydraulic.pack.converter.TexturePathConverter;
 import org.geysermc.hydraulic.pack.converter.UvLockModelConverter;
 import org.geysermc.hydraulic.pack.modules.MetadataPackModule;
 import org.geysermc.hydraulic.platform.mod.ModInfo;
@@ -38,6 +39,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -72,6 +74,7 @@ public class PackManager {
     private final HydraulicImpl hydraulic;
     private final Path vanillaPath;
     private final List<PackModule<?>> modules = new ArrayList<>();
+    private PackListener packListener;
 
     private final ListMultimap<String, ModInfo> namespacesToMods = MultimapBuilder.hashKeys().arrayListValues(1).build();
     private final ListMultimap<String, Identifier> modsToBlocks = MultimapBuilder.hashKeys().arrayListValues().build();
@@ -91,6 +94,10 @@ public class PackManager {
      */
     public void initialize() {
         initializeModLookups();
+
+        // A conversion interrupted by a crash can leave its temp directory behind; clean those up
+        // so they aren't mistaken for pack output
+        cleanUpOrphanedTempDirs();
 
         final Collection<ModInfo> mods = this.hydraulic.mods();
         final Collection<ModInfo> allMods = this.hydraulic.allMods();
@@ -123,6 +130,8 @@ public class PackManager {
         this.packConverters = new ArrayList<>(AssetConverters.converters(hydraulic.isDev()));
         this.packConverters.remove(AssetConverters.MODEL);
         this.packConverters.remove(AssetConverters.MANIFEST);
+        this.packConverters.remove(AssetConverters.TEXTURE);
+        this.packConverters.add(AssetConverters.create(new TexturePathConverter()));
         this.packConverters.add(AssetConverters.create(
                 new CustomModelConverter(this.modelProvider),
                 AssetConverters.MODEL,
@@ -157,7 +166,12 @@ public class PackManager {
             }
         }
 
-        GeyserApi.api().eventBus().register(this.hydraulic, new PackListener(this.hydraulic, this));
+        GeyserApi.api().eventBus().register(this.hydraulic, this.packListener = new PackListener(this.hydraulic, this));
+
+        // Start converting packs now, while the server is still booting, instead of when Geyser
+        // asks for the packs later - converting on the pack event thread blocks the server and
+        // trips the watchdog for large mod sets
+        this.packListener.startConversions();
     }
 
     /**
@@ -170,7 +184,7 @@ public class PackManager {
     @SuppressWarnings({ "rawtypes", "unchecked" })
     boolean createPack(@NotNull ModInfo mod, @NotNull Path packPath) {
         List<ConverterPipeline<?, ?>> pipelines = new ArrayList<>(packConverters);
-        pipelines.add(AssetConverters.create(new MetadataPackModule(mod)));
+        pipelines.add(AssetConverters.create(new MetadataPackModule(mod, this.hydraulic.mod(Constants.MOD_ID).roots())));
         for (PackModule<?> module : this.modules) {
             pipelines.addAll(module.converters(mod));
         }
@@ -212,7 +226,48 @@ public class PackManager {
             LOGGER.error("Failed to export pack for mod {}", mod.id(), ex);
         }
 
-        return Files.exists(packPath);
+        return Files.isRegularFile(packPath);
+    }
+
+    /**
+     * Removes leftover {@code <name>.mcpack_mcpack} and {@code <name>.mcpack.tmp} directories and
+     * files from interrupted conversions.
+     */
+    private void cleanUpOrphanedTempDirs() {
+        for (ModInfo mod : this.hydraulic.allMods()) {
+            if (shouldIgnoreMod(mod)) {
+                continue;
+            }
+
+            Path storage = this.hydraulic.modStorage(mod).pack().getParent();
+            if (storage == null || !Files.isDirectory(storage)) {
+                continue;
+            }
+
+            try (Stream<Path> stream = Files.list(storage)) {
+                stream.filter(path -> {
+                    String name = path.getFileName().toString();
+                    return name.endsWith("_mcpack") || name.endsWith(".mcpack.tmp");
+                }).forEach(this::deleteRecursively);
+            } catch (IOException e) {
+                LOGGER.warn("Failed to list storage dir {}", storage, e);
+            }
+        }
+    }
+
+    private void deleteRecursively(Path path) {
+        try (Stream<Path> walk = Files.walk(path)) {
+            walk.sorted(Comparator.comparingInt(Path::getNameCount).reversed())
+                .forEach(p -> {
+                    try {
+                        Files.delete(p);
+                    } catch (IOException ignored) {
+                    }
+                });
+            LOGGER.info("Removed orphaned temp pack path {}", path);
+        } catch (IOException e) {
+            LOGGER.warn("Failed to remove orphaned temp pack path {}", path, e);
+        }
     }
 
     private void callEvents(@NotNull Event event) {

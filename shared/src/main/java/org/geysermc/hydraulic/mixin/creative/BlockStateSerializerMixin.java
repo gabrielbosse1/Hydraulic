@@ -10,6 +10,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import team.unnamed.creative.blockstate.BlockState;
+import team.unnamed.creative.blockstate.Variant;
 import team.unnamed.creative.metadata.pack.PackFormat;
 import team.unnamed.creative.serialize.minecraft.blockstate.BlockStateSerializer;
 
@@ -34,6 +35,38 @@ public class BlockStateSerializerMixin {
             // This was removed from forge in 1.15
             LOGGER.warn("Ignoring forge_marker blockstate: " + key);
             cir.setReturnValue(null);
+        }
+    }
+
+    /**
+     * Normalizes negative variant rotations into the range creative accepts. Some mods write
+     * rotations like {@code "x": -90} in their blockstates, which the game renders fine but
+     * creative rejects with "X rotation must be a positive multiple of 90", dropping the whole
+     * blockstate. A rotation is only meaningful modulo 360, so adding a full turn is equivalent;
+     * folding negatives into [0, 360) keeps the value for every consumer that reduces mod 360,
+     * and creative's [0, 270] check only ever sees non-negative values.
+     */
+    @Inject(
+        method = "readVariant(Lcom/google/gson/JsonObject;)Lteam/unnamed/creative/blockstate/Variant;",
+        at = @At("HEAD")
+    )
+    private static void normalizeRotations(JsonObject node, CallbackInfoReturnable<Variant> cir) {
+        normalizeRotation(node, "x");
+        normalizeRotation(node, "y");
+    }
+
+    private static void normalizeRotation(JsonObject node, String field) {
+        JsonElement element = node.get(field);
+        if (element == null || !element.isJsonPrimitive()) {
+            return;
+        }
+
+        try {
+            int rotation = element.getAsJsonPrimitive().getAsInt();
+            if (rotation < 0) {
+                node.addProperty(field, Math.floorMod(rotation, 360));
+            }
+        } catch (NumberFormatException ignored) {
         }
     }
 }

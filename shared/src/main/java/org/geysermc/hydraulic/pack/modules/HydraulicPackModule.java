@@ -2,7 +2,6 @@ package org.geysermc.hydraulic.pack.modules;
 
 import com.google.auto.service.AutoService;
 import org.geysermc.hydraulic.Constants;
-import org.geysermc.hydraulic.block.CullingRules;
 import org.geysermc.hydraulic.pack.PackModule;
 import org.geysermc.hydraulic.pack.context.PackPostProcessContext;
 import org.geysermc.hydraulic.util.GeoUtil;
@@ -33,10 +32,6 @@ public class HydraulicPackModule extends PackModule<HydraulicPackModule> {
 
             GeoUtil.addSharedGeometries(context.bedrockResourcePack());
 
-            // Add the culling rules for the vanilla leaves model and the shared fluid and cube geometry
-            context.bedrockResourcePack().addExtraFile(CullingRules.vanillaLeaves(), CullingRules.path(CullingRules.VANILLA_LEAVES));
-            context.bedrockResourcePack().addExtraFile(CullingRules.sameBlock(CullingRules.FLUID, GeoUtil.FLUID_BONE, true), CullingRules.path(CullingRules.FLUID));
-            context.bedrockResourcePack().addExtraFile(CullingRules.sameBlock(CullingRules.CUBE, GeoUtil.CUBE_BONE, false), CullingRules.path(CullingRules.CUBE));
         });
     }
 

@@ -9,6 +9,7 @@ import org.geysermc.hydraulic.pack.PackModule;
 import org.geysermc.hydraulic.pack.TexturePackModule;
 import org.geysermc.hydraulic.pack.context.PackPostProcessContext;
 import org.geysermc.hydraulic.util.HydraulicKey;
+import org.geysermc.hydraulic.util.PackUtil;
 import org.geysermc.pack.bedrock.resource.BedrockResourcePack;
 import org.geysermc.pack.bedrock.resource.attachables.Attachable;
 import org.geysermc.pack.bedrock.resource.attachables.Attachables;
@@ -24,7 +25,6 @@ import team.unnamed.creative.item.Item;
 import team.unnamed.creative.item.ItemModel;
 import team.unnamed.creative.item.RangeDispatchItemModel;
 import team.unnamed.creative.item.ReferenceItemModel;
-import team.unnamed.creative.model.Model;
 import team.unnamed.creative.model.ModelTexture;
 
 import java.util.ArrayList;
@@ -179,17 +179,12 @@ public class BowPackModule extends TexturePackModule<BowPackModule> {
 
     @Nullable
     private String getTextureFromModel(@NotNull PackPostProcessContext<BowPackModule> context, @NotNull ResourcePack assets, @NotNull Key modelKey) {
-        Model model = assets.model(modelKey);
-        if (model == null) {
+        ModelTexture layer0 = PackUtil.firstTextureLayer(assets.model(modelKey));
+        if (layer0 == null) {
             return null;
         }
 
-        List<ModelTexture> layers = model.textures().layers();
-        if (layers.isEmpty()) {
-            return null;
-        }
-
-        return getOutputFromModel(context, layers.getFirst().key()).replace(".png", "");
+        return getOutputFromModel(context, layer0.key()).replace(".png", "");
     }
 
     @Override
